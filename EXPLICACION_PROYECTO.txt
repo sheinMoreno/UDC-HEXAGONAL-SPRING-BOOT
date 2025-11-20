@@ -1,0 +1,658 @@
+PROYECTO: API REST con Arquitectura Hexagonal y DDD (Smoreno)
+==========================================================================
+
+1. DESCRIPCION GENERAL
+--------------------------------------------------------------------------
+Este proyecto es una API REST construida con Spring Boot que aplica
+Arquitectura Hexagonal y Domain-Driven Design (DDD).
+
+Resumen corto:
+- API que separa reglas de negocio (dominio) de detalles tecnicos
+  (HTTP, BD, JWT) usando hexagonal + DDD.
+
+La API ofrece:
+- Autenticacion y autorizacion con JWT.
+- Gestion de usuarios (ADMIN / User).
+- Contexto de calificaciones academicas (Calificacion) con reglas de negocio
+  explicitas en el dominio.
+- Persistencia en PostgreSQL usando JPA/Hibernate y migraciones Flyway.
+- Documentacion OpenAPI/Swagger.
+
+El objetivo principal de la actividad es demostrar:
+- Como separar el dominio (reglas de negocio puras) de la infraestructura.
+- Como exponer servicios de aplicacion desde el dominio.
+- Como implementar adaptadores (REST, JPA, cache, JWT, email) alrededor
+  de los puertos del dominio.
+
+
+2. ARQUITECTURA HEXAGONAL EN EL PROYECTO
+--------------------------------------------------------------------------
+Los paquetes principales siguen este esquema:
+
+Resumen corto:
+- Dominio + puertos + servicios en el centro;
+  adaptadores (REST/JPA/JWT/cache) alrededor.
+
+- Dominio (Nucleo):
+  - co.edu.udec.smoreno.hexagonal.core.domin
+    - ValueObject.java, AggregateRoot.java, DomainEvent.java
+    - exception/ (DomainException, ValidationException, NotFoundException)
+    - users/ (Usuario y sus Value Objects)
+    - calificacion/ (Calificacion y sus Value Objects)
+
+- Puertos (interfaces que el dominio necesita):
+  - com.jcaa.hexagonal.core.port
+    - UsuarioRepository
+    - EmailSenderPort
+    - TokenIssuerPort
+    - TokenBlacklistStore
+    - PasswordHasherPort
+    - PasswordResetTokenStore
+    - CalificacionRepository
+
+- Servicios de aplicacion (casos de uso):
+  - com.jcaa.hexagonal.core.service
+    - AuthService, UsuarioService
+    - CalificacionService
+    - dto/ (DTOs de aplicacion)
+    - mappers/ (MapStruct para mapear dominio <-> DTO)
+
+- Adaptadores de infraestructura:
+  - com.jcaa.hexagonal.adapter.databases.sql
+    - Entidades JPA (UsuarioEntity, CalificacionEntity, etc.)
+    - JpaRepositories (UsuarioJpaRepository, CalificacionJpaRepository, etc.)
+    - Implementaciones de puertos (UsuarioRepositoryImpl, CalificacionRepositoryImpl)
+    - mappers/ (MapStruct para mapear dominio <-> entidad JPA)
+
+  - com.jcaa.hexagonal.adapter.databases.cache
+    - Implementaciones en memoria (Caffeine) para TokenBlacklistStore,
+      PasswordResetTokenStore.
+
+  - com.jcaa.hexagonal.adapter.rest
+    - BCryptPasswordHasher (implementa PasswordHasherPort)
+    - EmailSenderAdapter (implementa EmailSenderPort)
+    - JwtTokenIssuerAdapter (implementa TokenIssuerPort)
+    - JwtAuthenticationFilter (filtro JWT)
+    - config/SecurityConfig, JwtProperties
+
+- Entradas (entrypoints REST):
+  - com.jcaa.hexagonal.entrypoint.rest.v1
+    - AuthController
+    - UsuarioController
+    - CalificacionController
+    - dto/ (DTOs de entrada/salida)
+    - mappers/ (para Auth)
+    - documentation/SwaggerConfig
+  - entrypoint.rest.error.handler.GlobalExceptionHandler
+
+El dominio (core.domin, core.port, core.service) NO depende de los
+adaptadores. Los adaptadores dependen de los puertos y del dominio:
+esa es la inversion de dependencias tipica de una arquitectura hexagonal.
+
+
+3. CONTEXTO USUARIOS Y AUTENTICACION
+--------------------------------------------------------------------------
+Resumen corto:
+- Modela usuarios, registro y login con JWT, sin mezclar dominio con HTTP.
+
+3.1. Entidad de dominio Usuario
+Archivo: src/main/java/com/jcaa/hexagonal/core/domin/users/Usuario.java
+
+Fragmento clave:
+
+    public class Usuario extends AggregateRoot {
+        private UserId id;
+        private UserName userName;
+        private Email email;
+        private PasswordHash passwordHash;
+        private Role role;
+        private boolean isActive;
+        private LocalDateTime createdAt;
+        private LocalDateTime updatedAt;
+
+        public Usuario(UserId id, UserName userName, Email email,
+                       PasswordHash passwordHash, Role role) {
+            this.id = id;
+            this.userName = userName;
+            this.email = email;
+            this.passwordHash = passwordHash;
+            this.role = role;
+            this.isActive = true;
+            this.createdAt = LocalDateTime.now();
+            this.updatedAt = null;
+
+            addDomainEvent(new UserRegisteredEvent(id, userName, email, role));
+        }
+
+        public static Usuario create(UserName userName, Email email,
+                                     PasswordHash passwordHash, Role role) {
+            return new Usuario(UserId.newId(), userName, email, passwordHash, role);
+        }
+    }
+
+Objetivo:
+- Modelar el agregado raiz Usuario con invariantes simples (activo/inactivo).
+- Usar Value Objects (UserId, UserName, Email, PasswordHash, Role) para
+  validar reglas de cada atributo.
+- Registrar un evento de dominio UserRegisteredEvent cuando se crea.
+
+Explicacion corta:
+- Usuario es el agregado de identidad/seguridad y dispara
+  un evento cuando se registra.
+
+
+3.2. Servicio de aplicacion AuthService
+Archivo: src/main/java/com/jcaa/hexagonal/core/service/AuthService.java
+
+Fragmento clave (login):
+
+    public LoginResponse login(LoginRequest request) {
+        Email email = new Email(request.getEmail());
+        Usuario usuario = usuarioRepository.findByEmail(email)
+                .orElseThrow(() -> new ValidationException("Credenciales invalidas"));
+
+        ensureUsuarioActivo(usuario);
+
+        if (!passwordHasher.verify(request.getPassword(),
+                                   usuario.getPasswordHash().getValue())) {
+            throw new ValidationException("Credenciales invalidas");
+        }
+
+        String token = tokenIssuer.generateToken(
+                usuario.getId().getValue(),
+                usuario.getUserName().getValue(),
+                usuario.getRole().getValue()
+        );
+
+        return LoginResponse.builder()
+                .accessToken(token)
+                .userId(usuario.getId().getValue())
+                .userName(usuario.getUserName().getValue())
+                .email(usuario.getEmail().getValue())
+                .role(usuario.getRole().getValue())
+                .build();
+    }
+
+Objetivo:
+- Implementar el caso de uso "login":
+  - Validar credenciales usando PasswordHasherPort.
+  - Asegurar que el usuario este activo.
+  - Emitir un JWT usando TokenIssuerPort.
+- No conoce nada de HTTP ni de JPA: solo usa puertos.
+
+Explicacion corta:
+- AuthService encapsula login y emision de JWT sin depender de REST.
+
+
+3.3. Adaptador REST AuthController
+Archivo: src/main/java/com/jcaa/hexagonal/entrypoint/rest/v1/AuthController.java
+
+Fragmento clave (login):
+
+    @PostMapping("/login")
+    public ResponseEntity<LoginResponse> login(@Valid @RequestBody LoginRequest request) {
+        co.edu.udec.smoreno.hexagonal.core.service.dto.LoginRequest serviceRequest =
+                AuthMapper.INSTANCE.toServiceLoginRequest(request);
+        co.edu.udec.smoreno.hexagonal.core.service.dto.LoginResponse serviceResponse =
+                authService.login(serviceRequest);
+
+        LoginResponse response = AuthMapper.INSTANCE.toLoginResponse(serviceResponse);
+        return ResponseEntity.ok(response);
+    }
+
+Objetivo:
+- Traducir el DTO de entrada REST a DTO de servicio.
+- Invocar AuthService.
+- Devolver una respuesta HTTP amigable.
+- Aislar el dominio de detalles de HTTP/JSON.
+
+Explicacion corta:
+- AuthController es solo una "fachada HTTP" sobre AuthService.
+
+
+4. CONTEXTO CALIFICACION (AGREGADO RAIZ)
+--------------------------------------------------------------------------
+Resumen corto:
+- Modela calificaciones academicas con reglas como porcentajes <= 100
+  y fechas dentro del periodo academico.
+4.1. Value Objects clave
+Paquete: com.jcaa.hexagonal.core.domin.calificacion
+
+Ejemplos:
+
+CalificacionId (UUID no nulo/no vacio):
+
+    public class CalificacionId extends ValueObject {
+        private static final UUID EMPTY_UUID =
+                UUID.fromString("00000000-0000-0000-0000-000000000000");
+        private final UUID value;
+
+        public CalificacionId(UUID value) {
+            this.value = requireValid(value);
+        }
+
+        private static UUID requireValid(UUID value) {
+            if (value == null) {
+                throw new IllegalArgumentException(
+                    "El ID de la calificacion no puede ser nulo");
+            }
+            if (EMPTY_UUID.equals(value)) {
+                throw new IllegalArgumentException(
+                    "El ID de la calificacion no puede estar vacio");
+            }
+            return value;
+        }
+    }
+
+PeriodoAcademico (valida formato y rango de fechas):
+
+    public class PeriodoAcademico extends ValueObject {
+        private static final Pattern PATTERN =
+            Pattern.compile("^(\\d{4})-(1|2|intersemestral)$",
+                            Pattern.CASE_INSENSITIVE);
+
+        private final String value;
+        private final int anio;
+        private final TipoPeriodo tipoPeriodo;
+
+        public PeriodoAcademico(String rawValue) {
+            if (rawValue == null) {
+                throw new IllegalArgumentException(
+                    "El periodo academico no puede ser nulo");
+            }
+            String normalized = rawValue.trim().toLowerCase(Locale.ROOT);
+            if (normalized.isEmpty()) {
+                throw new IllegalArgumentException(
+                    "El periodo academico no puede estar vacio");
+            }
+
+            Matcher matcher = PATTERN.matcher(normalized.replace(" ", "-"));
+            if (!matcher.matches()) {
+                throw new IllegalArgumentException(
+                    "Formato de periodo academico invalido. Use por ejemplo " +
+                    "2024-1, 2024-2 o 2024-intersemestral");
+            }
+            ...
+        }
+
+        public boolean contieneFecha(LocalDate fecha) {
+            Objects.requireNonNull(fecha, "La fecha no puede ser nula");
+            return !fecha.isBefore(getFechaInicio())
+                   && !fecha.isAfter(getFechaFin());
+        }
+    }
+
+Objetivo:
+- Encapsular reglas de negocio en tipos fuertes (VOs).
+- Evitar que datos invalidos entren al agregado Calificacion.
+
+Explicacion corta:
+- Cada VO valida su dato y evita errores antes de llegar al agregado.
+
+
+4.2. Agregado raiz Calificacion
+Archivo: src/main/java/com/jcaa/hexagonal/core/domin/calificacion/Calificacion.java
+
+Fragmento clave (creacion e invariantes):
+
+    public static Calificacion create(
+            FechaCalificacion fecha,
+            EstudianteId estudianteId,
+            DocenteId docenteId,
+            AsignaturaId asignaturaId,
+            CarreraId carreraId,
+            UniversidadId universidadId,
+            PeriodoAcademico periodo,
+            ActividadEvaluada actividadEvaluada,
+            PorcentajeActividad porcentaje,
+            NotaValor nota) {
+
+        Calificacion calificacion = new Calificacion(
+                CalificacionId.newId(),
+                fecha,
+                estudianteId,
+                docenteId,
+                asignaturaId,
+                carreraId,
+                universidadId,
+                periodo,
+                actividadEvaluada,
+                porcentaje,
+                nota,
+                false,
+                false,
+                LocalDateTime.now(),
+                null,
+                null
+        );
+
+        calificacion.addDomainEvent(new CalificacionCreadaEvent(
+                calificacion.id,
+                calificacion.estudianteId,
+                calificacion.asignaturaId,
+                calificacion.actividadEvaluada,
+                calificacion.nota,
+                calificacion.porcentaje
+        ));
+
+        return calificacion;
+    }
+
+    private void ensureFechaDentroDePeriodo() {
+        LocalDate fechaValor = fecha.getValue();
+        if (!periodo.contieneFecha(fechaValor)) {
+            throw new ValidationException(
+                "La fecha de la calificacion debe estar dentro del periodo academico");
+        }
+    }
+
+Fragmento clave (actualizar nota):
+
+    public void actualizarNota(NotaValor nuevaNota,
+                               DocenteId docenteOperacion,
+                               LocalDate fechaOperacion) {
+        Objects.requireNonNull(nuevaNota, "La nueva nota es requerida");
+        Objects.requireNonNull(fechaOperacion, "La fecha de operacion es requerida");
+
+        ensureNoAnulada();
+        ensureNoCerrada();
+        ensureDocenteAutorizado(docenteOperacion);
+
+        if (!periodo.contieneFecha(fechaOperacion)) {
+            throw new ValidationException(
+                "No se puede modificar la nota fuera del periodo academico");
+        }
+
+        if (this.nota.equals(nuevaNota)) {
+            return;
+        }
+
+        this.nota = nuevaNota;
+        markUpdated();
+
+        addDomainEvent(new CalificacionModificadaEvent(
+                id,
+                estudianteId,
+                asignaturaId
+        ));
+    }
+
+Objetivo:
+- Garantizar invariantes de dominio:
+  - La fecha de la calificacion esta dentro del periodo academico.
+  - No se puede modificar si esta anulada o cerrada.
+  - Solo el docente asignado puede modificar la nota.
+- Disparar eventos de dominio para posibles integraciones futuras.
+
+Explicacion corta:
+- Calificacion concentra las reglas de negocio de notas y porcentajes.
+
+
+4.3. Servicio de aplicacion CalificacionService
+Archivo: src/main/java/com/jcaa/hexagonal/core/service/CalificacionService.java
+
+Fragmento clave (control de suma de porcentajes):
+
+    public CalificacionDto crearCalificacion(CrearCalificacionRequest request,
+                                             UUID docenteAutenticadoId) {
+        ...
+        List<Calificacion> existentes = calificacionRepository
+                .findByEstudianteAndAsignaturaAndPeriodo(estudianteId,
+                                                         asignaturaId,
+                                                         periodo);
+
+        BigDecimal porcentajeNuevo = request.getPorcentaje();
+        BigDecimal porcentajeAcumulado = existentes.stream()
+                .map(c -> c.getPorcentaje().getValue())
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+        if (porcentajeNuevo != null &&
+            porcentajeAcumulado.add(porcentajeNuevo)
+                    .compareTo(new BigDecimal("100")) > 0) {
+            throw new ValidationException(
+                "La suma de porcentajes de las actividades no puede superar 100");
+        }
+        ...
+    }
+
+Objetivo:
+- Implementar la regla de negocio:
+  "La suma de porcentajes de actividades del estudiante en la asignatura
+   no puede exceder 100%".
+- Usar el repositorio de dominio para traer otras calificaciones del mismo
+  estudiante/asignatura/periodo y sumar sus porcentajes.
+
+Explicacion corta:
+- CalificacionService coordina repositorio y agregado para que el
+  porcentaje total nunca supere 100.
+
+
+4.4. Controller REST CalificacionController
+Archivo: src/main/java/com/jcaa/hexagonal/entrypoint/rest/v1/CalificacionController.java
+
+Fragmento clave (endpoint POST crear calificacion):
+
+    @PostMapping
+    @PreAuthorize("isAuthenticated()")
+    public ResponseEntity<CalificacionResponse> crearCalificacion(
+            @Valid @RequestBody CalificacionRequest request,
+            Authentication authentication) {
+        UUID docenteId = UUID.fromString(authentication.getName());
+
+        CrearCalificacionRequest serviceRequest = new CrearCalificacionRequest();
+        serviceRequest.setFecha(request.getFecha());
+        serviceRequest.setEstudianteId(request.getEstudianteId());
+        serviceRequest.setAsignaturaId(request.getAsignaturaId());
+        serviceRequest.setCarreraId(request.getCarreraId());
+        serviceRequest.setUniversidadId(request.getUniversidadId());
+        serviceRequest.setPeriodo(request.getPeriodo());
+        serviceRequest.setActividadEvaluada(request.getActividadEvaluada());
+        serviceRequest.setPorcentaje(request.getPorcentaje());
+        serviceRequest.setNota(request.getNota());
+
+        CalificacionDto dto =
+                calificacionService.crearCalificacion(serviceRequest, docenteId);
+        return new ResponseEntity<>(toResponse(dto), HttpStatus.CREATED);
+    }
+
+Objetivo:
+- Exponer el caso de uso crear calificacion como endpoint REST.
+- Obtener el docente autenticado desde el token JWT (Authentication).
+- Validar el request con anotaciones de Jakarta Validation.
+
+Explicacion corta:
+- El controller recibe JSON, valida, llama al servicio y devuelve la
+  calificacion creada.
+
+
+5. SEGURIDAD Y JWT
+--------------------------------------------------------------------------
+Resumen corto:
+- JWT se usa para autenticar y cargar el usuario/rol en cada peticion.
+5.1. Filtro JWT
+Archivo: src/main/java/com/jcaa/hexagonal/adapter/rest/JwtAuthenticationFilter.java
+
+Fragmento clave:
+
+    protected void doFilterInternal(HttpServletRequest request,
+                                   HttpServletResponse response,
+                                   FilterChain filterChain) {
+        String authHeader = request.getHeader("Authorization");
+
+        if (!hasBearerToken(authHeader)) {
+            filterChain.doFilter(request, response);
+            return;
+        }
+
+        String token = extractToken(authHeader);
+
+        if (tokenBlacklistStore.isTokenBlacklisted(token)) {
+            filterChain.doFilter(request, response);
+            return;
+        }
+
+        if (tokenIssuer.validateToken(token)
+            && SecurityContextHolder.getContext().getAuthentication() == null) {
+            UUID userId = tokenIssuer.getUserIdFromToken(token);
+            String userName = tokenIssuer.getUserNameFromToken(token);
+            String role = tokenIssuer.getRoleFromToken(token);
+
+            String authority = "ROLE_" + role.toUpperCase();
+            UsernamePasswordAuthenticationToken authentication =
+                    new UsernamePasswordAuthenticationToken(
+                            userId.toString(),
+                            null,
+                            Collections.singletonList(
+                                new SimpleGrantedAuthority(authority))
+                    );
+            ...
+            SecurityContextHolder.getContext().setAuthentication(authentication);
+        }
+
+        filterChain.doFilter(request, response);
+    }
+
+Objetivo:
+- Leer el token JWT del header Authorization.
+- Validar el token y verificar que no este en la blacklist.
+- Cargar en el contexto de seguridad el usuario autenticado con su rol.
+- Permitir que los controllers usen Authentication para obtener el userId.
+
+Explicacion corta:
+- El filtro JWT traduce el token en un usuario autenticado con roles.
+
+
+5.2. Configuracion de seguridad
+Archivo: src/main/java/com/jcaa/hexagonal/adapter/rest/config/SecurityConfig.java
+
+Fragmento clave:
+
+    private static final String[] PUBLIC_ENDPOINTS = {
+            "/api/v1/auth/**",
+            "/swagger-ui/**",
+            "/v3/api-docs/**",
+            "/api-docs/**",
+            "/swagger-ui.html"
+    };
+
+    @Bean
+    public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        http
+                .csrf(AbstractHttpConfigurer::disable)
+                .sessionManagement(session ->
+                    session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .authorizeHttpRequests(auth -> auth
+                        .requestMatchers(PUBLIC_ENDPOINTS).permitAll()
+                        .requestMatchers("/api/v1/users/me").authenticated()
+                        .requestMatchers("/api/v1/users/**").hasRole("ADMIN")
+                        .requestMatchers("/api/v1/calificaciones/**").authenticated()
+                        .requestMatchers("/api/v1/contratos/**").authenticated()
+                        .requestMatchers("/api/v1/empleos/**").authenticated()
+                        .anyRequest().authenticated()
+                )
+                .addFilterBefore(jwtAuthenticationFilter,
+                                UsernamePasswordAuthenticationFilter.class);
+
+        return http.build();
+    }
+
+Objetivo:
+- Definir endpoints publicos (auth y swagger) y protegidos.
+- Aplicar el filtro JWT antes del filtro de autenticacion por formulario.
+- Configurar la aplicacion como completamente stateless (sin sesiones).
+
+Explicacion corta:
+- SecurityConfig define que rutas son publicas y cuales requieren JWT/roles.
+
+
+6. PERSISTENCIA Y MIGRACIONES
+--------------------------------------------------------------------------
+Resumen corto:
+- Flyway crea y versiona las tablas de Postgres para alinear BD y dominio.
+6.1. Migraciones Flyway
+Directorio: src/main/resources/db/migration
+
+- V1__init.sql
+  - Crea tablas: users, password_reset_tokens, token_blacklist, contratos,
+    empleos.
+  - Inserta un usuario admin de ejemplo.
+
+- V5__add_calificaciones_table.sql
+  - Crea la tabla calificaciones con columnas:
+    id, fecha, estudiante_id, docente_id, asignatura_id, carrera_id,
+    universidad_id, periodo, actividad_evaluada, porcentaje, nota,
+    anulada, cerrada, created_at, updated_at, anulada_at.
+  - Crea indice:
+    idx_calificaciones_estudiante_asignatura_periodo
+    sobre (estudiante_id, asignatura_id, periodo).
+
+Objetivo:
+- Mantener el esquema de la base de datos versionado y repetible.
+- Alinear las tablas con las entidades JPA y el modelo de dominio.
+
+Explicacion corta:
+- Cada script Flyway describe un cambio en la BD que se ejecuta una sola vez.
+
+
+7. FLUJOS TIPICOS
+--------------------------------------------------------------------------
+Resumen corto:
+- Describe como se encadenan REST -> servicio -> dominio -> repositorio
+  en los casos de uso mas comunes.
+7.1. Registro y login de usuario
+- POST /api/v1/auth/register
+  - AuthController -> AuthService.register()
+  - Usuario.create() -> UsuarioRepository.save()
+  - Devuelve UsuarioResponse.
+
+- POST /api/v1/auth/login
+  - AuthController -> AuthService.login()
+  - Valida credenciales, genera JWT.
+  - Devuelve LoginResponse con accessToken.
+
+
+7.2. Registrar una calificacion
+- Requiere token JWT (usuario autenticado, se asume rol docente).
+- POST /api/v1/calificaciones
+  - CalificacionController.crearCalificacion()
+  - CalificacionService.crearCalificacion()
+    - Valida que la suma de porcentajes no pase de 100.
+    - Crea Calificacion (agregado), se disparan eventos de dominio.
+    - Guarda via CalificacionRepository (CalificacionRepositoryImpl + JPA).
+  - Devuelve CalificacionResponse.
+
+
+7.3. Actualizar nota y porcentaje
+- PUT /api/v1/calificaciones/{id}/nota
+  - Solo el docente asignado puede modificar la nota.
+  - Se valida que la fecha de operacion este dentro del periodo academico.
+
+- PUT /api/v1/calificaciones/{id}/porcentaje
+  - Ajusta el porcentaje verificando que la suma total no pase de 100.
+
+
+7.4. Anular calificacion
+- POST /api/v1/calificaciones/{id}/anular?reportada={true|false}
+  - Endpoint protegido con rol ADMIN.
+  - Si la calificacion ya fue reportada (reportada=true),
+    el dominio lanza ValidationException y no se anula.
+
+
+8. CONCLUSION
+--------------------------------------------------------------------------
+La aplicacion demuestra:
+- Una separacion clara entre dominio, aplicacion, infraestructura y
+  entrypoints (hexagonal).
+- Uso intensivo de Value Objects para capturar reglas de negocio.
+- Agregados raiz que contienen la logica y los invariantes mas importantes
+  (Usuario y Calificacion).
+- Eventos de dominio para potencial integración con otros contextos.
+- Adaptadores bien definidos para JPA, JWT, email, cache y REST.
+
+Los fragmentos de codigo incluidos muestran las decisiones clave:
+validacion en el dominio, uso de puertos y servicios de aplicacion,
+configuracion de seguridad, y migraciones de base de datos.
+
+Explicacion corta final:
+- El proyecto es un ejemplo completo y sencillo de como aplicar
+  hexagonal + DDD en una API real con autenticacion y calificaciones.
